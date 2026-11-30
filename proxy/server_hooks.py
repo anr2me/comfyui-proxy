@@ -1009,6 +1009,30 @@ def _file_desc(path: str, query) -> str:
 # ---------------------------------------------------------------------------
 
 @web.middleware
+def _log_upload_done(use_cpu: bool, answer, size, seconds: float):
+    """Say that an upload finished, with the name of the file that the remote saved.
+    The remote can change the name (for example "lq (1).mp4" when "lq.mp4" exists), so
+    the name comes from its answer and not from the request."""
+    label = "CPU" if use_cpu else "GPU"
+    info = answer.json() or {}
+    name = info.get("name")
+    if not isinstance(name, str) or not name:
+        logger.info(f"[ComfyUI Proxy] Upload completed on remote {label} (the answer has no file name).")
+        return
+    subfolder = info.get("subfolder")
+    if isinstance(subfolder, str) and subfolder:
+        name = f"{subfolder}/{name}"
+    name = re.sub(r"[\x00-\x1f\x7f]", "?", name)  # no control characters in the log
+    details = [f"type: {info['type']}"] if isinstance(info.get("type"), str) else []
+    if size:
+        details.append(f"{size / (1024 * 1024):.1f} MB in {seconds:.0f}s")
+    logger.info(
+        f"[ComfyUI Proxy] Upload completed on remote {label}: {name}"
+        + (f" ({', '.join(details)})" if details else "")
+        + "."
+    )
+
+
 async def proxy_middleware(request: web.Request, handler):
     path = request.rel_url.path
     canonical = _strip_api_prefix(path)
@@ -1166,10 +1190,18 @@ async def proxy_middleware(request: web.Request, handler):
             # keep the GPU warm for continued viewing/playback.
             keepalive.note_view_activity()
     sink = viewcache.make_sink(view_local_path, request, use_cpu) if view_local_path else None
+    is_upload = request.method == "POST" and canonical in ("/upload/image", "/upload/mask")
+    upload_answer = None
+    if is_upload and sink is None:
+        # Keep the short JSON answer of the remote: it has the name of the saved file.
+        upload_answer = sink = forwarder.ResponseCollector()
+    started = time.monotonic()
     resp = await forwarder.forward_http(request, use_cpu=use_cpu, sink=sink)
     if file_key is not None:
         forwarder.note_file_result(True, *file_key, resp.status, _file_desc(path, request.rel_url.query))
-    if request.method == "POST" and canonical in ("/upload/image", "/upload/mask") and 200 <= resp.status < 300:
+    if is_upload and 200 <= resp.status < 300:
+        if upload_answer is not None:
+            _log_upload_done(use_cpu, upload_answer, request.content_length, time.monotonic() - started)
         # An upload is what changes the Imported list: refresh the saved copy now,
         # from the container that took it (it is awake), so opening the tab later
         # needs no request to the remote at all (files_cache.py).

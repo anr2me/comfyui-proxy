@@ -14,6 +14,7 @@ Two aiohttp ClientSessions are kept alive for the process lifetime:
 
 import asyncio
 import importlib
+import json
 import logging
 import time
 import zlib
@@ -358,6 +359,64 @@ def get_timeout() -> aiohttp.ClientTimeout:
     return aiohttp.ClientTimeout(total=t, sock_connect=min(t, 30))
 
 
+UPLOAD_ROUTES = ("/upload/image", "/upload/mask")
+
+
+def is_upload_request(request: web.Request) -> bool:
+    """True for a file upload to ComfyUI, with or without the /api prefix."""
+    return request.method == "POST" and request.rel_url.path.rstrip("/").endswith(UPLOAD_ROUTES)
+
+
+def get_upload_timeout() -> aiohttp.ClientTimeout:
+    """Timeouts for a file upload. A big video can need more time than the Timeout
+    setting, so that setting limits only the time without data from the remote
+    (sock_read). UPLOAD_HARD_CEILING (config.py) limits the whole upload (total)."""
+    t = cfgmod.number("timeout", 5.0)
+    ceiling = max(float(cfgmod.UPLOAD_HARD_CEILING), t)
+    return aiohttp.ClientTimeout(total=ceiling, sock_connect=min(t, 30), sock_read=t)
+
+
+class ResponseCollector:
+    """A sink (see viewcache.py) that keeps a small response in memory, so the
+    caller can read it after forward_http returns. Used for the short JSON answer
+    of an upload. An answer bigger than LIMIT bytes is not kept."""
+
+    LIMIT = 64 * 1024
+
+    def __init__(self):
+        self.status = None
+        self.complete = False
+        self._encoding = None
+        self._buf = bytearray()
+        self._too_big = False
+
+    def begin(self, status, headers):
+        self.status = status
+        self._encoding = headers.get("Content-Encoding")
+
+    async def write(self, chunk):
+        if len(self._buf) + len(chunk) > self.LIMIT:
+            self._too_big = True
+        elif not self._too_big:
+            self._buf += chunk
+
+    def end(self, complete):
+        self.complete = complete
+
+    def json(self):
+        """The answer as a dict, or None if it is incomplete, too big or not JSON."""
+        if not self.complete or self._too_big:
+            return None
+        raw = _decode_error_body(bytes(self._buf), self._encoding)
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+
 _wake_lock = asyncio.Lock()
 _in_flight_wake = {False: None, True: None}  # keyed by use_cpu -> shared asyncio.Task
 
@@ -517,7 +576,8 @@ async def forward_http(request: web.Request, use_cpu: bool = False, sink=None) -
         target_url += f"?{request.rel_url.query_string}"
 
     headers = copy_request_headers(request, use_cpu=use_cpu)
-    timeout = get_timeout()
+    is_upload = is_upload_request(request)
+    timeout = get_upload_timeout() if is_upload else get_timeout()
     # body_exists, not can_read_body: the latter turns False as soon as anything
     # upstream (e.g. the middleware peeking at a history clear/delete or a queue
     # cancel) has already read the body, which made this forward an EMPTY body
@@ -573,6 +633,13 @@ async def forward_http(request: web.Request, use_cpu: bool = False, sink=None) -
 
         except asyncio.TimeoutError:
             logger.error(f"[ComfyUI Proxy] Timeout forwarding {request.method} {request.rel_url.path} to remote {label}")
+            if is_upload:
+                logger.error(
+                    f"[ComfyUI Proxy] The upload stopped because the remote {label} sent no data for "
+                    f"{timeout.sock_read:g}s, or because the upload took more than {timeout.total:g}s. "
+                    "The file did not arrive. Raise the Timeout in the proxy panel, or "
+                    "UPLOAD_HARD_CEILING in proxy/config.py."
+                )
             return web.json_response(
                 {"error": f"ComfyUI Proxy: remote {label} timed out (increase the timeout in the proxy panel if it's cold-booting)"},
                 status=504,
