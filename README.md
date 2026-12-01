@@ -148,6 +148,13 @@ Tap the pill, then the label, to open the panel.
   progress bar and final log lines to arrive, then disconnects — unless a
   file is still being auto-downloaded (it waits for that to
   finish) or you've turned on **Keep GPU warm**.
+- Some nodes queue the next job by themselves on the remote. VHS Meta Batch
+  Manager does this for each batch. The proxy does not send these jobs, but it
+  finds them. It tracks each job that runs or waits on the remote for your
+  session, and it keeps the progress connection open until all of them are
+  done. The console log shows a line like `Remote GPU has job <id> for client
+  <id> that did not come through the proxy ... tracking it now.` Jobs of other
+  sessions do not keep the connection open.
 - If the remote refuses a job (for example, a node has a value that is not in
   its list), the error dialog shows as usual. The proxy then closes the live
   progress connection at once, unless you have other jobs running. The GPU
