@@ -29,6 +29,11 @@ Flow, per the intended sequence:
      a configurable delay (default 5s) before unsubscribing logs and closing
      the shadow connection, so in-flight progress/log animations (and the
      final "Prompt executed in ..." log line) still reach the UI.
+     A job that the remote queues by itself for the same clientId (VHS Meta
+     Batch Manager does this for the next batch) never passes through /prompt,
+     so the proxy would not know it. Such a job is adopted: when its messages
+     arrive, or when the remote's /queue lists it, it is tracked like any other
+     job, and the stream stays open until it is done too.
   5. If the stream ends while jobs are still queued/running (the remote was
      preempted, scaled down or crashed), those jobs are lost: it is logged as
      an error, the client's tracked jobs are dropped, and announce_interrupted()
@@ -491,14 +496,77 @@ def _status_queue_remaining(parsed, default: int) -> int:
         return default
 
 
-async def _relay_for(ws_remote, client_id: str, seconds: float) -> bool:
+# Remote messages that show a job is running. Each carries the prompt_id of that job.
+_ACTIVITY_MSG_TYPES = {"execution_start", "execution_cached", "executed", "progress", "progress_state"}
+
+
+def _prompt_id_of_activity(parsed):
+    """The prompt_id in a message that shows a job is running, else None. The
+    "executing" message with node=None is a completion, not activity."""
+    if not isinstance(parsed, dict):
+        return None
+    data = parsed.get("data")
+    mtype = parsed.get("type")
+    if not isinstance(data, dict):
+        return None
+    if mtype == "executing" and data.get("node") is None:
+        return None
+    if mtype in _ACTIVITY_MSG_TYPES or mtype == "executing":
+        prompt_id = data.get("prompt_id")
+        return prompt_id if isinstance(prompt_id, str) and prompt_id else None
+    return None
+
+
+def _adopt_job(client_id: str, prompt_id, finished_ids) -> bool:
+    """Start tracking a job of this client that the proxy did not queue itself.
+    A job that this stream already saw complete is never adopted again."""
+    if not prompt_id or prompt_id in finished_ids or prompt_id in state.incomplete_ids():
+        return False
+    state.mark_job_queued(prompt_id, client_id)
+    logger.info(
+        f"[ComfyUI Proxy] Remote GPU has job {prompt_id} for client {client_id} that did not come through the "
+        "proxy (for example, VHS Meta Batch Manager queues the next batch by itself); tracking it now."
+    )
+    return True
+
+
+async def _adopt_from_remote_queue(base: str, headers: dict, client_id: str, finished_ids) -> int:
+    """Ask the remote's /queue for running or waiting jobs of this client that the
+    proxy does not track, and adopt them. Returns how many it adopted."""
+    session = forwarder.get_tracking_session()
+    try:
+        async with session.get(f"{base}/queue", headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status >= 400:
+                return 0
+            data = await r.json(content_type=None)
+    except Exception as e:
+        logger.warning(f"[ComfyUI Proxy] Could not read the remote queue for client {client_id}: {e}")
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    adopted = 0
+    for key in ("queue_running", "queue_pending"):
+        for item in data.get(key) or []:
+            try:
+                prompt_id, extra_data = item[1], item[3]
+            except (IndexError, KeyError, TypeError):
+                continue
+            if isinstance(extra_data, dict) and extra_data.get("client_id") == client_id:
+                if _adopt_job(client_id, prompt_id, finished_ids):
+                    adopted += 1
+    return adopted
+
+
+async def _relay_for(ws_remote, client_id: str, seconds: float, on_text=None) -> bool:
     """Keep reading the remote shadow socket and relaying what it sends onto
     the local one for up to `seconds`, instead of just sleeping. A plain
     sleep leaves everything the remote sends in that window sitting unread
     in the socket's buffer — and when the connection is then closed those
     messages are lost, including the final "Prompt executed in ..." log line
     the remote emits right after its completion message. Returns True if the
-    remote closed the socket meanwhile."""
+    remote closed the socket meanwhile. on_text, if given, is called with the
+    parsed JSON (or None) of every text message, so the caller can still see
+    what happens in that window."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
     while True:
@@ -511,6 +579,12 @@ async def _relay_for(ws_remote, client_id: str, seconds: float) -> bool:
             return False
         if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
             await _inject_local(client_id, msg)
+            if on_text is not None and msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    parsed = json.loads(msg.data)
+                except Exception:
+                    parsed = None
+                on_text(parsed)
         elif msg.type in (
             aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING,
             aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR,
@@ -518,7 +592,7 @@ async def _relay_for(ws_remote, client_id: str, seconds: float) -> bool:
             return True
 
 
-async def _extend_for_view_activity(client_id: str, ws_remote):
+async def _extend_for_view_activity(client_id: str, ws_remote, on_text=None):
     """Keep this relay's already-open websocket connection alive after the
     last job, instead of pinging separately: an open, pending connection is
     what actually counts as "busy" to a scale-to-zero serverless platform,
@@ -560,7 +634,7 @@ async def _extend_for_view_activity(client_id: str, ws_remote):
             reason = why
             logger.info(f"[ComfyUI Proxy] Keeping progress stream open for client {client_id}: {why}...")
         step = 2.0 if downloading else min(10.0, idle_left)
-        if await _relay_for(ws_remote, client_id, step):
+        if await _relay_for(ws_remote, client_id, step, on_text):
             logger.info(f"[ComfyUI Proxy] Remote closed the progress stream for client {client_id}; ending extension.")
             return
 
@@ -583,6 +657,35 @@ async def _run_relay(client_id: str):
     cancelled = False          # ended by cancel_all_relays() (manual reset), not by the remote
     ws_remote = None           # the shadow websocket, once connected
     watchdog = None            # _idle_watchdog() task for this stream
+    finished_ids = set()       # prompt_ids seen completing on this stream: never adopted again
+
+    def note_common(parsed):
+        """Bookkeeping for every remote message, wherever it is read."""
+        nonlocal last_queue_remaining
+        last_queue_remaining = _status_queue_remaining(parsed, last_queue_remaining)
+        files_cache.note_message(parsed)  # remember that a job saved a file to the output folder
+        viewcache.note_job_message(parsed)  # remember the output files this job reports
+        if isinstance(parsed, dict) and parsed.get("type") == RESOURCE_MONITOR_EVENT:
+            _resource_monitor_seen[client_id] = time.monotonic()
+        elif isinstance(parsed, dict) and parsed.get("type") == KIKOSTATS_EVENT:
+            _kikostats_seen[client_id] = time.monotonic()
+        elif isinstance(parsed, dict) and parsed.get("type") == ADVANCED_MONITOR_EVENT:
+            _advanced_monitor_seen[client_id] = time.monotonic()
+        elif isinstance(parsed, dict) and parsed.get("type") == FEIXUE_MONITOR_EVENT:
+            _feixue_monitor_seen[client_id] = time.monotonic()
+
+    def on_activity(parsed):
+        """A message shows that a job of this client is running. If the proxy does
+        not know that job, adopt it: work is going on again, so do not close."""
+        nonlocal finished_clean
+        if _adopt_job(client_id, _prompt_id_of_activity(parsed), finished_ids):
+            finished_clean = False
+            _draining_tasks.discard(me)
+
+    def on_late_text(parsed):
+        """For the messages read while the stream waits to close (see below)."""
+        note_common(parsed)
+        on_activity(parsed)
 
     logger.info(f"[ComfyUI Proxy] Connecting remote GPU progress stream for client {client_id}... [relay {rid}]")
     try:
@@ -598,17 +701,7 @@ async def _run_relay(client_id: str):
                     except Exception:
                         parsed = None
 
-                    last_queue_remaining = _status_queue_remaining(parsed, last_queue_remaining)
-                    files_cache.note_message(parsed)  # remember that a job saved a file to the output folder
-                    viewcache.note_job_message(parsed)  # remember the output files this job reports
-                    if isinstance(parsed, dict) and parsed.get("type") == RESOURCE_MONITOR_EVENT:
-                        _resource_monitor_seen[client_id] = time.monotonic()
-                    elif isinstance(parsed, dict) and parsed.get("type") == KIKOSTATS_EVENT:
-                        _kikostats_seen[client_id] = time.monotonic()
-                    elif isinstance(parsed, dict) and parsed.get("type") == ADVANCED_MONITOR_EVENT:
-                        _advanced_monitor_seen[client_id] = time.monotonic()
-                    elif isinstance(parsed, dict) and parsed.get("type") == FEIXUE_MONITOR_EVENT:
-                        _feixue_monitor_seen[client_id] = time.monotonic()
+                    note_common(parsed)
 
                     if not got_sid:
                         # This very first message arrives right after connecting,
@@ -631,6 +724,7 @@ async def _run_relay(client_id: str):
                         continue
 
                     await _inject_local(client_id, msg)
+                    on_activity(parsed)
 
                     finished = False
                     finished_prompt_id = None
@@ -659,6 +753,7 @@ async def _run_relay(client_id: str):
                         # queue_remaining==0 without a prompt_id: those of every job seen so far).
                         viewcache.download_job_outputs(finished_prompt_id)
                         if finished_prompt_id:
+                            finished_ids.add(finished_prompt_id)
                             state.mark_job_done(finished_prompt_id)
                         else:
                             state.clear_all()  # queue_remaining==0 is a global signal, not scoped to one prompt_id
@@ -681,8 +776,14 @@ async def _run_relay(client_id: str):
                                     f"[ComfyUI Proxy] No jobs left on remote GPU for client {client_id}; "
                                     f"keeping progress stream open {delay:g}s more for final UI updates."
                                 )
-                                if await _relay_for(ws_remote, client_id, delay):
+                                if await _relay_for(ws_remote, client_id, delay, on_late_text):
                                     break  # the remote closed the socket on its own
+                            # The remote can hold more jobs of this client that never came
+                            # through /prompt (VHS Meta Batch Manager queues the next batch
+                            # by itself). Its queue says so: adopt them, so this check sees them.
+                            if (not state.has_incomplete_job_for_client(client_id)
+                                    and (last_queue_remaining > 0 or delay <= 0)):
+                                await _adopt_from_remote_queue(base, headers, client_id, finished_ids)
                             # Re-check: ensure_relay_ready() treats this task as
                             # "already ready" for as long as it's alive, so a
                             # prompt re-submitted during the delay above reuses
@@ -692,18 +793,20 @@ async def _run_relay(client_id: str):
                             # abandoning that job's progress tracking with it.
                             if state.has_incomplete_job_for_client(client_id):
                                 finished_clean = False
+                                _draining_tasks.discard(me)
                                 logger.info(
                                     f"[ComfyUI Proxy] New job queued for client {client_id} during the grace "
                                     "period; keeping the progress stream open instead of closing it."
                                 )
                             else:
                                 if keepalive.enabled() or viewcache.has_active_downloads():
-                                    await _extend_for_view_activity(client_id, ws_remote)
+                                    await _extend_for_view_activity(client_id, ws_remote, on_late_text)
                                 # The extension above can run for a while —
                                 # a prompt could have been resubmitted during
                                 # it too, so check once more before closing.
                                 if state.has_incomplete_job_for_client(client_id):
                                     finished_clean = False
+                                    _draining_tasks.discard(me)
                                     logger.info(
                                         f"[ComfyUI Proxy] New job queued for client {client_id} during the "
                                         "keep-alive extension; keeping the progress stream open instead of closing it."
