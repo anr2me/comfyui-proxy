@@ -1008,7 +1008,6 @@ def _file_desc(path: str, query) -> str:
 # Middleware
 # ---------------------------------------------------------------------------
 
-@web.middleware
 def _log_upload_done(use_cpu: bool, answer, size, seconds: float):
     """Say that an upload finished, with the name of the file that the remote saved.
     The remote can change the name (for example "lq (1).mp4" when "lq.mp4" exists), so
@@ -1033,6 +1032,7 @@ def _log_upload_done(use_cpu: bool, answer, size, seconds: float):
     )
 
 
+@web.middleware
 async def proxy_middleware(request: web.Request, handler):
     path = request.rel_url.path
     canonical = _strip_api_prefix(path)
