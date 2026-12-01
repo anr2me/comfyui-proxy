@@ -40,6 +40,13 @@ QUEUE_PLACEHOLDER_MARGIN = 60
 # this off. Edit here; not shown in the UI.
 IDLE_STREAM_TIMEOUT = 60
 
+# The longest time, in seconds, that one file upload (/upload/image, /upload/mask) may
+# take from start to end. During an upload, the Timeout setting is only the longest
+# time without any data from the remote, so a big video can take longer than the
+# Timeout. This is the hard limit: the proxy stops the upload after this time (or
+# after the Timeout, if that is longer). Edit here; not shown in the UI.
+UPLOAD_HARD_CEILING = 1800
+
 DEFAULT_CONFIG = {
     "enabled": False,          # forwarder is OFF by default
     "remote_url": "",          # the GPU endpoint, e.g. https://my-endpoint.runpod.net

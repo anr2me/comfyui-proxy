@@ -56,8 +56,10 @@ Tap the pill, then the label, to open the panel.
   up, in seconds. Serverless GPUs can take a while to cold-start when
   capacity is scarce, so this defaults fairly high (300s). Raise it if you
   see timeout errors right after queuing a prompt. While the proxy is on,
-  the **Run** button (and file uploads) wait this long too — ComfyUI itself
+  the **Run** button waits this long too — ComfyUI itself
   normally gives up after 60 seconds, which a cold start can easily outlast.
+  A file upload uses this value in a different way. See
+  [What happens automatically](#what-happens-automatically).
 - **Unresponsive-GPU polling cooldown** — if the remote stops responding
   entirely, pauses automatic background checks for this many seconds before
   trying again, so a broken connection doesn't keep your serverless
@@ -119,6 +121,17 @@ Tap the pill, then the label, to open the panel.
 - The remote is only woken up when you queue a prompt, check the queue, or
   (if configured) when something actually needs to upload/view a file and
   no separate CPU endpoint is available.
+- A big video can take a long time to upload. For an upload, the **Timeout**
+  is the longest time that the proxy waits for data from the remote. The
+  upload itself can take longer than the **Timeout**. The proxy stops an upload
+  that takes more than 30 minutes (1800 seconds). To change this limit, edit
+  `UPLOAD_HARD_CEILING` in `proxy/config.py`.
+- When an upload finishes, the console log shows the name of the file that the
+  remote saved. For example:
+  `Upload completed on remote CPU: lq.mp4 (type: input, 120.5 MB in 83s).`
+  Use this name to find your file. The remote can change the name. For
+  example, it saves a second `lq.mp4` as `lq (1).mp4`. If an upload fails, the
+  log shows an error and the file did not arrive.
 - If you press **Run** while the GPU is still starting up, each click shows
   up in the **Job Queue** straight away, marked as waiting for a machine, so
   you know it registered (and how many you've queued). You can cancel these
