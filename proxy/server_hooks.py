@@ -1206,6 +1206,9 @@ async def proxy_middleware(request: web.Request, handler):
         # from the container that took it (it is awake), so opening the tab later
         # needs no request to the remote at all (files_cache.py).
         files_cache.refresh_input_soon(use_cpu)
+        # ...and it changes the dropdowns that list the input files (the video list of
+        # VHS Load Video, for example): fetch only those lists again (models_cache.py).
+        models_cache.schedule_upload_refresh()
     return resp
 
 
@@ -1222,11 +1225,12 @@ def _public_config() -> dict:
     # The defaults themselves, so the panel never has to repeat them (they live in config.py only).
     cfg["defaults"] = {
         k: v for k, v in cfgmod.DEFAULT_CONFIG.items()
-        if k not in ("models_cache", "models_cache_url", "auth_key", "remote_cpu_auth_key")
+        if k not in ("models_cache", "models_cache_url", "models_input_fields", "auth_key", "remote_cpu_auth_key")
     }
     cfg["auth_key_set"] = bool(cfg.get("auth_key"))
     cfg["remote_cpu_auth_key_set"] = bool(cfg.get("remote_cpu_auth_key"))
     cfg.pop("models_cache", None)
+    cfg.pop("models_input_fields", None)
     cfg.pop("auth_key", None)
     cfg.pop("remote_cpu_auth_key", None)
     return cfg

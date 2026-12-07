@@ -47,6 +47,24 @@ IDLE_STREAM_TIMEOUT = 60
 # after the Timeout, if that is longer). Edit here; not shown in the UI.
 UPLOAD_HARD_CEILING = 1800
 
+# After a file upload finishes, the proxy gets the remote lists of input files again (see
+# models_cache.py), so a new file shows in lists such as the VHS Load Video video list.
+# The model lists are not fetched again. The proxy waits this many seconds first. Uploads
+# that finish in this time share one refresh. Edit here; not shown in the UI.
+UPLOAD_REFRESH_DELAY = 2
+
+# The dropdowns that list files of the "input" folder, in the form "NodeClass.input". The
+# proxy fetches these lists again after an upload. Nodes of ComfyUI itself (LoadImage, for
+# example) are found without this list, because they set an "image_upload" flag on the
+# dropdown. These VideoHelperSuite nodes set no flag, so they are named here. Add the
+# dropdowns of other custom nodes here. Edit here; not shown in the UI.
+INPUT_FILE_FIELDS = (
+    "VHS_LoadVideo.video",
+    "VHS_LoadVideoFFmpeg.video",
+    "VHS_LoadAudioUpload.audio",
+    "VHS_LoadImages.directory",  # lists the subfolders of "input", not files
+)
+
 DEFAULT_CONFIG = {
     "enabled": False,          # forwarder is OFF by default
     "remote_url": "",          # the GPU endpoint, e.g. https://my-endpoint.runpod.net
@@ -111,6 +129,9 @@ DEFAULT_CONFIG = {
                                          # 0 = never latch; cooldown only.
     "models_cache": None,      # dict of {"NodeName.param": [model, ...]} pulled once from remote
     "models_cache_url": None,  # remote_url the cache was pulled from (detects URL changes)
+    "models_input_fields": None,  # keys of models_cache that list uploaded input files (the node
+                                   # sets an "image_upload", "video_upload", ... flag on them);
+                                   # only these are fetched again after an upload
 }
 
 _lock = threading.RLock()

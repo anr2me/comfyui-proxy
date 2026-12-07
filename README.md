@@ -176,6 +176,28 @@ Tap the pill, then the label, to open the panel.
   Added models on the server? Use **Refresh Models** — it fetches right away,
   waking the GPU (or the CPU endpoint) if needed. If the dropdowns still look
   stale, reload the ComfyUI browser tab.
+  The dropdowns of input files (for example, the video list of VHS Load
+  Video) work the same way. They show the files in the `input` folder of the
+  remote. They do not show files that exist only on your computer. If the
+  proxy has no list yet, these dropdowns stay empty. VHS Load Video shows
+  only the files directly in the `input` folder that have the extension
+  `webm`, `mp4`, `mkv`, `gif` or `mov`. It does not show files in
+  subfolders. VHS Load Images (Upload) shows the subfolders of `input`
+  (it ignores `clipspace`), not files.
+  When an upload finishes, the proxy fetches again only the lists of input
+  files. It does not fetch the model lists again, so many models do not
+  make this slow. The proxy waits 2 seconds first, so uploads that finish
+  together share one fetch. The proxy finds these lists from the upload
+  flag that the nodes of ComfyUI set on the dropdown (for example,
+  `image_upload` in Load Image), and from `INPUT_FILE_FIELDS` in
+  `proxy/config.py`. That list has the VHS Load Video, VHS Load Video
+  FFmpeg, VHS Load Audio (Upload) and VHS Load Images (Upload) dropdowns.
+  Add the dropdowns of other custom nodes to it. If the CPU endpoint took the upload, the proxy asks
+  the CPU endpoint. If the proxy
+  saved its lists with an older version, the first upload fetches all lists
+  once. To load the new list, press `R` in ComfyUI or reload the browser
+  tab. To change the wait time, edit `UPLOAD_REFRESH_DELAY` in
+  `proxy/config.py`.
 - The **Imported** tab of the Media Assets panel lists the files on the
   remote (those you uploaded or imported), not the ones on your computer.
   That list is kept on your computer (in `remote_files.db`, separately for

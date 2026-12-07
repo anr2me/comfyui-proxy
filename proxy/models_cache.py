@@ -18,10 +18,17 @@ possible. Which remote gets asked:
     postponed until the GPU next starts for a job: needs_refresh() tells
     server_hooks.py when that moment has come.
 The list is cached under the GPU URL either way.
+
+The list also has the files of the remote "input" folder (for example, the video
+list of VHS Load Video). After each successful file upload, only these input file
+lists are fetched again, node by node, so the new file shows in the dropdowns and the
+model lists are not scanned again (see schedule_upload_refresh()).
 """
 
 import asyncio
 import logging
+import os
+from urllib.parse import quote
 
 from . import config as cfgmod
 from . import forwarder
@@ -69,13 +76,37 @@ def cached_models(cfg=None) -> dict:
 
 
 _NOT_MODEL_FOLDERS = {"custom_nodes"}  # folder_paths entries that don't hold model files
+_MAX_INPUT_FILES = 50000  # stop listing the local input folder after this many files
 _PLACEHOLDER_OPTIONS = {"", "none", "None"}  # "no model" entries that sit in some dropdowns
+
+
+def _local_input_files() -> frozenset:
+    """The files of this computer's own "input" folder, as paths relative to it
+    (with "/" as the separator), and the names of its subfolders. Nodes such as
+    LoadImage and VHS Load Video list these files, and VHS Load Images lists the
+    subfolders. The remote may not have them."""
+    try:
+        import folder_paths
+        root = folder_paths.get_input_directory()
+    except Exception:
+        return frozenset()
+    files = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        if rel == ".":
+            files.update(dirnames)
+        for name in filenames:
+            files.add(name if rel == "." else f"{rel}/{name}".replace(os.sep, "/"))
+        if len(files) >= _MAX_INPUT_FILES:
+            break
+    return frozenset(files)
 
 
 def _local_model_file_sets() -> list:
     """The file list of every model folder this ComfyUI knows about
     (checkpoints, loras, vae, controlnet, ...), taken from its own
-    folder_paths. Empty if folder_paths isn't available."""
+    folder_paths, and the file list of its "input" folder. Empty if
+    folder_paths isn't available."""
     try:
         import folder_paths
     except ImportError:
@@ -90,6 +121,9 @@ def _local_model_file_sets() -> list:
             continue
         if files:
             file_sets.append(frozenset(files))
+    input_files = _local_input_files()
+    if input_files:
+        file_sets.append(input_files)
     return file_sets
 
 
@@ -107,7 +141,8 @@ def _combo_options(pdef):
 
 def hide_local_models(data) -> int:
     """Empty every dropdown in an /object_info dict (in place) whose options
-    are model files from this computer's own model folders. Used while the
+    are files from this computer's own model folders or its input folder
+    (images, videos, ...). Used while the
     proxy is on but no model list is cached for the remote yet: those local
     files may not exist there, so offering none is safer than offering them.
     Other dropdowns (samplers, schedulers, ...) are not touched. Returns how
@@ -190,22 +225,155 @@ def schedule_refresh(force: bool = False, manual: bool = False):
     return task
 
 
-async def refresh_models_cache(force: bool = False, manual: bool = False):
+async def refresh_models_cache(force: bool = False, manual: bool = False, after_upload: bool = False):
     """Fetch the remote's model list and cache it (see _refresh_models_cache);
     counted by is_refreshing() while it runs or waits for its turn."""
     global _refreshing
     _refreshing += 1
     try:
-        return await _refresh_models_cache(force=force, manual=manual)
+        return await _refresh_models_cache(force=force, manual=manual, after_upload=after_upload)
     finally:
         _refreshing -= 1
 
 
-async def _refresh_models_cache(force: bool = False, manual: bool = False):
+_upload_refresh_waiting = False  # a refresh after an upload is waiting for its delay to pass
+
+
+def _is_upload_field(pdef) -> bool:
+    """True for a dropdown input that lists uploaded files. Such a node of
+    ComfyUI itself sets an upload flag in the options of the input
+    ("image_upload" in LoadImage, "audio_upload" in LoadAudio, ...). Nodes
+    that set no flag (the VHS ones) are named in config.INPUT_FILE_FIELDS."""
+    opts = pdef[1] if isinstance(pdef, list) and len(pdef) > 1 else None
+    return isinstance(opts, dict) and any(
+        isinstance(k, str) and k.endswith("_upload") and v is True for k, v in opts.items()
+    )
+
+
+def schedule_upload_refresh():
+    """Fetch the remote lists of input files again, in the background, after a
+    file upload finished on the remote, so the new file shows in the dropdowns
+    (for example, the video list of VHS Load Video). A short delay
+    (config.UPLOAD_REFRESH_DELAY) comes first: uploads that finish during it
+    share one fetch."""
+    global _upload_refresh_waiting
+    if not forwarder.target_base() or _upload_refresh_waiting:
+        return None
+    _upload_refresh_waiting = True
+
+    async def _run():
+        global _upload_refresh_waiting
+        try:
+            await asyncio.sleep(max(0.0, float(cfgmod.UPLOAD_REFRESH_DELAY)))
+        finally:
+            _upload_refresh_waiting = False
+        try:
+            await refresh_input_lists()
+        except Exception as e:
+            logger.warning(f"[ComfyUI Proxy] Remote input file list refresh after an upload failed: {e}")
+
+    task = asyncio.create_task(_run())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+async def refresh_input_lists():
+    """Fetch again only the cached dropdowns that list uploaded input files
+    (see _refresh_input_lists); counted by is_refreshing() while it runs."""
+    global _refreshing
+    _refreshing += 1
+    try:
+        return await _refresh_input_lists()
+    finally:
+        _refreshing -= 1
+
+
+async def _refresh_input_lists():
+    """Ask the remote for the nodes that have an input file dropdown
+    (GET /object_info/<node>, which does not scan the model folders) and put
+    their new option lists in the cache. The other lists stay as they are.
+    Without a cached list for this remote, or with a cache from an older
+    version that does not say which dropdowns hold input files, all the lists
+    are fetched once instead. A node that cannot be fetched keeps its old list."""
+    gpu_base = forwarder.target_base()
+    if not gpu_base:
+        return None
+    cfg = cfgmod.load_config()
+    fields = cfg.get("models_input_fields")
+    if not _cached_for(cfg, gpu_base) or not isinstance(fields, list):
+        return await refresh_models_cache(force=True, after_upload=True)
+    cached = cfg.get("models_cache") or {}
+    fields = set(fields) | {k for k in cfgmod.INPUT_FILE_FIELDS if k in cached}
+
+    nodes = {}
+    for key in sorted(fields):
+        node, _, param = str(key).partition(".")
+        nodes.setdefault(node, []).append(param)
+    if not nodes:
+        return cached_models(cfg)  # the remote has no input file dropdowns
+
+    async with _refresh_lock:
+        cfg = cfgmod.load_config()
+        if not _cached_for(cfg, gpu_base):
+            return None
+        wake = True
+        if _gpu_active():
+            use_cpu = False  # already awake: ask it, nothing to wake
+            wake = False
+        elif _cpu_endpoint_configured():
+            use_cpu = True  # the CPU container took the upload and shares the input folder
+        else:
+            use_cpu = False  # the GPU took the upload, so it is awake now
+        label = "CPU" if use_cpu else "GPU"
+        base = forwarder.target_base(use_cpu)
+        if wake:
+            await forwarder.wake_remote_if_needed("refreshing the remote input file lists", use_cpu=use_cpu)
+
+        session = forwarder.get_tracking_session()
+        timeout = forwarder.get_timeout()
+        headers = {"Accept-Encoding": forwarder.get_safe_accept_encoding()}
+        auth_key = cfgmod.get("remote_cpu_auth_key" if use_cpu else "auth_key")
+        if auth_key:
+            headers["Authorization"] = f"Bearer {auth_key}"
+
+        updated = {}
+        for node, params in nodes.items():
+            try:
+                async with session.get(f"{base}/object_info/{quote(node, safe='')}", headers=headers, timeout=timeout) as resp:
+                    if resp.status >= 400:
+                        logger.warning(f"[ComfyUI Proxy] Remote {label} returned HTTP {resp.status} while fetching the input file list of {node}")
+                        continue
+                    data = await resp.json(content_type=None)
+            except Exception as e:
+                logger.warning(f"[ComfyUI Proxy] Failed to fetch the input file list of {node} from the {label}: {e}")
+                continue
+            node_info = data.get(node) if isinstance(data, dict) else None
+            inputs = node_info.get("input") if isinstance(node_info, dict) else None
+            if not isinstance(inputs, dict):
+                continue
+            for param in params:
+                for group in ("required", "optional"):
+                    group_inputs = inputs.get(group)
+                    pdef = group_inputs.get(param) if isinstance(group_inputs, dict) else None
+                    if isinstance(pdef, list) and pdef and isinstance(pdef[0], list):
+                        updated[f"{node}.{param}"] = pdef[0]
+
+        cfg = cfgmod.load_config()
+        if not updated or cfg.get("models_cache_url") != gpu_base:
+            return cached_models(cfg)  # nothing new, or the URL changed while fetching
+        models = {**(cfg.get("models_cache") or {}), **updated}
+        cfgmod.update_config({"models_cache": models})
+        logger.info(f"[ComfyUI Proxy] Refreshed {len(updated)} input file list(s) from the {label} ({base}) after an upload.")
+        return models
+
+
+async def _refresh_models_cache(force: bool = False, manual: bool = False, after_upload: bool = False):
     """Fetch the remote's model list and cache it. `force` refetches even if
     one is cached; `manual` says the user asked for it (the "Refresh Models"
     button), which makes it worth waking a GPU when there is no cheaper way
-    to get the list."""
+    to get the list. `after_upload` says a file was just uploaded: the
+    remote that took it is awake, so it is treated like `manual`."""
     global _deferred_logged
     gpu_base = forwarder.target_base()
     if not gpu_base:
@@ -222,7 +390,7 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False):
         elif _cpu_endpoint_configured():
             use_cpu = True  # a file listing doesn't need a GPU: ask the cheap CPU container
             wake = True
-        elif manual or not _cached_for(cfg, gpu_base):
+        elif manual or after_upload or not _cached_for(cfg, gpu_base):
             # No CPU endpoint to ask. Either the user explicitly wants the list
             # now, or there is none at all yet — and a workflow can't be set up
             # without picking models — so here the GPU is worth waking.
@@ -230,7 +398,7 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False):
             wake = True
             logger.info(
                 "[ComfyUI Proxy] Waking the GPU to fetch the remote model list "
-                f"({'you asked for a refresh' if manual else 'no model list yet and no CPU endpoint configured'})."
+                f"({'you asked for a refresh' if manual else 'a file was just uploaded' if after_upload else 'no model list yet and no CPU endpoint configured'})."
             )
         else:
             if not _deferred_logged:
@@ -268,6 +436,7 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False):
             return cached_models(cfg)
 
         models = {}
+        input_fields = []  # the dropdowns that list uploaded input files (see _is_upload_field)
         for node_name, node_info in (data if isinstance(data, dict) else {}).items():
             if not isinstance(node_info, dict):
                 continue
@@ -277,6 +446,8 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False):
                     # ComfyUI combo/dropdown inputs are encoded as [[opt1, opt2, ...], {...}]
                     if isinstance(pdef, list) and len(pdef) > 0 and isinstance(pdef[0], list):
                         models[f"{node_name}.{pname}"] = pdef[0]
+                        if _is_upload_field(pdef) or f"{node_name}.{pname}" in cfgmod.INPUT_FILE_FIELDS:
+                            input_fields.append(f"{node_name}.{pname}")
 
         if not models:
             # e.g. a gateway or cold-start page answered 200 with JSON that isn't
@@ -287,6 +458,6 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False):
             )
             return cached_models(cfg)
 
-        cfgmod.update_config({"models_cache": models, "models_cache_url": gpu_base})
+        cfgmod.update_config({"models_cache": models, "models_cache_url": gpu_base, "models_input_fields": input_fields})
         logger.info(f"[ComfyUI Proxy] Cached remote model list from the {label} ({base}) ({len(models)} dropdown fields).")
         return models
