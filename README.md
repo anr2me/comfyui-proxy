@@ -132,6 +132,16 @@ Tap the pill, then the label, to open the panel.
   Use this name to find your file. The remote can change the name. For
   example, it saves a second `lq.mp4` as `lq (1).mp4`. If an upload fails, the
   log shows an error and the file did not arrive.
+- The remote can answer a long upload with a redirect (HTTP 303), because
+  one request has a time limit there. For example, Modal uses 150 seconds.
+  The browser follows the redirect and waits for the end of the upload. The
+  proxy sends this follow-up request to the same endpoint as the upload.
+  The log shows a line when the redirect happens. The lines about the CPU
+  endpoint show the request method, so you can see the POST request and
+  the follow-up GET request. The log also shows a line when the remote
+  answers an upload with another HTTP 3xx or 4xx status. The upload-completed line
+  and the refresh of the input file lists come when the follow-up request
+  finishes.
 - If you press **Run** while the GPU is still starting up, each click shows
   up in the **Job Queue** straight away, marked as waiting for a machine, so
   you know it registered (and how many you've queued). You can cancel these

@@ -363,8 +363,11 @@ UPLOAD_ROUTES = ("/upload/image", "/upload/mask")
 
 
 def is_upload_request(request: web.Request) -> bool:
-    """True for a file upload to ComfyUI, with or without the /api prefix."""
-    return request.method == "POST" and request.rel_url.path.rstrip("/").endswith(UPLOAD_ROUTES)
+    """True for a file upload to ComfyUI, with or without the /api prefix. Also true
+    for the GET request that the browser sends when the remote answers a long upload
+    with a redirect (HTTP 303) to a result link: it waits for the end of the same
+    upload. ComfyUI has no other GET route on these paths."""
+    return request.method in ("POST", "GET") and request.rel_url.path.rstrip("/").endswith(UPLOAD_ROUTES)
 
 
 def get_upload_timeout() -> aiohttp.ClientTimeout:

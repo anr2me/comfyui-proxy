@@ -971,16 +971,21 @@ def _hook_resource_monitor_events(server) -> None:
 # player's Range requests come in bursts: one line per route and interval is enough
 # to say that they go to the CPU container.
 CPU_ROUTE_LOG_INTERVAL = 30.0
+_UPLOAD_ROUTES = ("/upload/image", "/upload/mask")
+_upload_redirect_cpu = {}  # upload route -> True if the CPU endpoint took the upload that got a redirect
 _cpu_route_logged = {}  # route -> [monotonic time of its last line, requests since that were not logged]
 
 
-def _log_cpu_route(path: str, saving: bool = False) -> None:
+def _log_cpu_route(path: str, saving: bool = False, method: str = "GET") -> None:
     """Say that a request goes to the CPU container because the GPU isn't active: once
-    per route per CPU_ROUTE_LOG_INTERVAL, with how many similar requests were left out
-    since the line before. A file that is already fully on this computer never gets here
-    (it is served locally, silently); these are the ones that still have to come from
-    the remote. `saving`: the response is also being saved as a local copy."""
-    route = "/".join(path.split("/")[:3])  # "/api/view", "/api/assets" (not every asset's own URL), "/upload/image"
+    per method and route per CPU_ROUTE_LOG_INTERVAL, with how many similar requests were
+    left out since the line before. A file that is already fully on this computer never
+    gets here (it is served locally, silently); these are the ones that still have to
+    come from the remote. `saving`: the response is also being saved as a local copy.
+    The method is in the line, because a long upload has a POST request and then a GET
+    request on the same path (see the 303 handling in the middleware)."""
+    # "/api/view", "/api/assets" (not every asset's own URL), "/upload/image"
+    route = method + " " + "/".join(path.split("/")[:3])
     now = time.monotonic()
     entry = _cpu_route_logged.get(route)
     if entry is not None and now - entry[0] < CPU_ROUTE_LOG_INTERVAL:
@@ -989,7 +994,7 @@ def _log_cpu_route(path: str, saving: bool = False) -> None:
     skipped = entry[1] if entry else 0
     _cpu_route_logged[route] = [now, 0]
     logger.info(
-        f"[ComfyUI Proxy] Using remote CPU container for {path} (GPU not active)"
+        f"[ComfyUI Proxy] Using remote CPU container for {method} {path} (GPU not active)"
         + (", saving a local copy" if saving else "")
         + (f"; {skipped} similar request(s) not logged since the last line" if skipped else "")
         + "."
@@ -1170,6 +1175,11 @@ async def proxy_middleware(request: web.Request, handler):
     # target when eligible and the GPU isn't already active, otherwise to the
     # GPU as usual.
     use_cpu = _use_cpu_target(canonical, path)
+    is_upload = request.method in ("POST", "GET") and canonical in _UPLOAD_ROUTES
+    if is_upload and request.method == "GET" and canonical in _upload_redirect_cpu:
+        # The result link of a long upload (see below) belongs to the endpoint that took
+        # the upload, even if the choice would be another one now.
+        use_cpu = _upload_redirect_cpu[canonical]
     is_view_route = any(canonical == p or canonical.startswith(p + "/") for p in CPU_ELIGIBLE_PREFIXES)
     file_key = None
     if use_cpu and request.method in ("GET", "HEAD") and (is_view_route or _is_asset_route(path)):
@@ -1180,7 +1190,7 @@ async def proxy_middleware(request: web.Request, handler):
         if held is not None:
             return held
     if use_cpu:
-        _log_cpu_route(path, saving=bool(view_local_path))
+        _log_cpu_route(path, saving=bool(view_local_path), method=request.method)
     else:
         if not relay.has_active_relay():
             asyncio.create_task(forwarder.wake_remote_if_needed(f"request to {path}"))
@@ -1190,7 +1200,6 @@ async def proxy_middleware(request: web.Request, handler):
             # keep the GPU warm for continued viewing/playback.
             keepalive.note_view_activity()
     sink = viewcache.make_sink(view_local_path, request, use_cpu) if view_local_path else None
-    is_upload = request.method == "POST" and canonical in ("/upload/image", "/upload/mask")
     upload_answer = None
     if is_upload and sink is None:
         # Keep the short JSON answer of the remote: it has the name of the saved file.
@@ -1199,6 +1208,22 @@ async def proxy_middleware(request: web.Request, handler):
     resp = await forwarder.forward_http(request, use_cpu=use_cpu, sink=sink)
     if file_key is not None:
         forwarder.note_file_result(True, *file_key, resp.status, _file_desc(path, request.rel_url.query))
+    if is_upload and resp.status == 303:
+        # The remote answers a request that takes longer than its time limit with a
+        # redirect to a result link. The browser follows it with a GET request, which
+        # comes back here and ends the upload (the code below). An upload that takes
+        # longer than one more time limit gets another redirect: the same happens again.
+        _upload_redirect_cpu[canonical] = use_cpu
+        logger.info(
+            f"[ComfyUI Proxy] The upload is still running on the remote {'CPU' if use_cpu else 'GPU'} "
+            "after its time limit for one request. The browser waits for it on the result link."
+        )
+    elif is_upload and 300 <= resp.status < 500:
+        # (5xx answers are logged as errors by forward_http.)
+        logger.warning(
+            f"[ComfyUI Proxy] The remote {'CPU' if use_cpu else 'GPU'} answered {request.method} {path} "
+            f"with HTTP {resp.status}, not as an upload that finished."
+        )
     if is_upload and 200 <= resp.status < 300:
         if upload_answer is not None:
             _log_upload_done(use_cpu, upload_answer, request.content_length, time.monotonic() - started)
