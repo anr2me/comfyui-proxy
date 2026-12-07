@@ -179,7 +179,9 @@ Tap the pill, then the label, to open the panel.
   the panel says **Updating model list...** meanwhile, then **Remote model
   list cached (N fields)**. If it says **not yet cached**, the fetch failed
   (see the console log) and the model dropdowns stay empty until it works,
-  so you can't pick a model the server might not have. Each list belongs to
+  so you can't pick a model the server might not have. This includes the
+  dropdowns that join the files of two folders, such as the CLIP loaders of
+  ComfyUI-GGUF. Each list belongs to
   its URL: another server's list is never reused, and a failed refresh
   keeps the last good list for the same URL. With a **Remote
   CPU URL** the list is fetched from that cheaper endpoint; without one the

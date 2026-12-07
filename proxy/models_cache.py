@@ -146,13 +146,17 @@ def hide_local_models(data) -> int:
     (images, videos, ...). Used while the
     proxy is on but no model list is cached for the remote yet: those local
     files may not exist there, so offering none is safer than offering them.
-    Other dropdowns (samplers, schedulers, ...) are not touched. Returns how
-    many dropdowns were emptied."""
+    Other dropdowns (samplers, schedulers, ...) are not touched. A dropdown that
+    joins the files of two folders (the CLIP loaders of ComfyUI-GGUF list the
+    "clip" and the "clip_gguf" folders together) is emptied too: all its options
+    must look like file names (they have a ".") and all be files of some folder.
+    Returns how many dropdowns were emptied."""
     if not isinstance(data, dict):
         return 0
     file_sets = _local_model_file_sets()
     if not file_sets:
         return 0
+    all_files = frozenset().union(*file_sets)
     hidden = 0
     for node_info in data.values():
         inputs = node_info.get("input") if isinstance(node_info, dict) else None
@@ -167,7 +171,10 @@ def hide_local_models(data) -> int:
                 if not options:
                     continue
                 real = {o for o in options if isinstance(o, str) and o not in _PLACEHOLDER_OPTIONS}
-                if real and any(real <= files for files in file_sets):
+                if real and (
+                    any(real <= files for files in file_sets)
+                    or (real <= all_files and all("." in o for o in real))
+                ):
                     if isinstance(pdef[0], list):
                         pdef[0] = []
                     else:
