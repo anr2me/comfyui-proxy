@@ -28,6 +28,7 @@ model lists are not scanned again (see schedule_upload_refresh()).
 import asyncio
 import logging
 import os
+import time
 from urllib.parse import quote
 
 from . import config as cfgmod
@@ -236,7 +237,8 @@ async def refresh_models_cache(force: bool = False, manual: bool = False, after_
         _refreshing -= 1
 
 
-_upload_refresh_waiting = False  # a refresh after an upload is waiting for its delay to pass
+_upload_refresh_due = None  # time (time.monotonic) when the waiting refresh starts; None if none waits
+_upload_refresh_first = 0.0  # time of the first upload that the waiting refresh waits for
 
 
 def _is_upload_field(pdef) -> bool:
@@ -253,20 +255,33 @@ def _is_upload_field(pdef) -> bool:
 def schedule_upload_refresh():
     """Fetch the remote lists of input files again, in the background, after a
     file upload finished on the remote, so the new file shows in the dropdowns
-    (for example, the video list of VHS Load Video). A short delay
-    (config.UPLOAD_REFRESH_DELAY) comes first: uploads that finish during it
-    share one fetch."""
-    global _upload_refresh_waiting
-    if not forwarder.target_base() or _upload_refresh_waiting:
+    (for example, the video list of VHS Load Video). The fetch waits until no
+    upload has finished for config.UPLOAD_REFRESH_DELAY seconds, so a batch of
+    uploads gets one fetch. It starts at the latest config.UPLOAD_REFRESH_MAX_WAIT
+    seconds after the first upload of the batch."""
+    global _upload_refresh_due, _upload_refresh_first
+    if not forwarder.target_base():
         return None
-    _upload_refresh_waiting = True
+    now = time.monotonic()
+    delay = max(0.0, float(cfgmod.UPLOAD_REFRESH_DELAY))
+    if _upload_refresh_due is not None:
+        # A fetch is already waiting: it waits again for this upload.
+        latest = _upload_refresh_first + max(delay, float(cfgmod.UPLOAD_REFRESH_MAX_WAIT))
+        _upload_refresh_due = min(now + delay, latest)
+        return None
+    _upload_refresh_first = now
+    _upload_refresh_due = now + delay
 
     async def _run():
-        global _upload_refresh_waiting
+        global _upload_refresh_due
         try:
-            await asyncio.sleep(max(0.0, float(cfgmod.UPLOAD_REFRESH_DELAY)))
+            while True:
+                wait = _upload_refresh_due - time.monotonic()
+                if wait <= 0:
+                    break
+                await asyncio.sleep(wait)
         finally:
-            _upload_refresh_waiting = False
+            _upload_refresh_due = None  # an upload from now on starts a new fetch
         try:
             await refresh_input_lists()
         except Exception as e:
@@ -317,18 +332,15 @@ async def _refresh_input_lists():
         cfg = cfgmod.load_config()
         if not _cached_for(cfg, gpu_base):
             return None
-        wake = True
+        # The endpoint that took the upload is awake: no wake check is needed.
         if _gpu_active():
-            use_cpu = False  # already awake: ask it, nothing to wake
-            wake = False
+            use_cpu = False
         elif _cpu_endpoint_configured():
             use_cpu = True  # the CPU container took the upload and shares the input folder
         else:
-            use_cpu = False  # the GPU took the upload, so it is awake now
+            use_cpu = False  # the GPU took the upload
         label = "CPU" if use_cpu else "GPU"
         base = forwarder.target_base(use_cpu)
-        if wake:
-            await forwarder.wake_remote_if_needed("refreshing the remote input file lists", use_cpu=use_cpu)
 
         session = forwarder.get_tracking_session()
         timeout = forwarder.get_timeout()
@@ -373,7 +385,8 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False, after
     one is cached; `manual` says the user asked for it (the "Refresh Models"
     button), which makes it worth waking a GPU when there is no cheaper way
     to get the list. `after_upload` says a file was just uploaded: the
-    remote that took it is awake, so it is treated like `manual`."""
+    remote that took it is awake, so it is treated like `manual`, but it is
+    not woken."""
     global _deferred_logged
     gpu_base = forwarder.target_base()
     if not gpu_base:
@@ -389,17 +402,18 @@ async def _refresh_models_cache(force: bool = False, manual: bool = False, after
             use_cpu = False  # already awake: ask it, nothing to wake
         elif _cpu_endpoint_configured():
             use_cpu = True  # a file listing doesn't need a GPU: ask the cheap CPU container
-            wake = True
+            wake = not after_upload  # after an upload, it is awake: it just took the file
         elif manual or after_upload or not _cached_for(cfg, gpu_base):
             # No CPU endpoint to ask. Either the user explicitly wants the list
             # now, or there is none at all yet — and a workflow can't be set up
             # without picking models — so here the GPU is worth waking.
             use_cpu = False
-            wake = True
-            logger.info(
-                "[ComfyUI Proxy] Waking the GPU to fetch the remote model list "
-                f"({'you asked for a refresh' if manual else 'a file was just uploaded' if after_upload else 'no model list yet and no CPU endpoint configured'})."
-            )
+            wake = not after_upload  # after an upload, the GPU is awake: it just took the file
+            if wake:
+                logger.info(
+                    "[ComfyUI Proxy] Waking the GPU to fetch the remote model list "
+                    f"({'you asked for a refresh' if manual else 'no model list yet and no CPU endpoint configured'})."
+                )
         else:
             if not _deferred_logged:
                 _deferred_logged = True

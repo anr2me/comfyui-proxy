@@ -49,9 +49,12 @@ UPLOAD_HARD_CEILING = 1800
 
 # After a file upload finishes, the proxy gets the remote lists of input files again (see
 # models_cache.py), so a new file shows in lists such as the VHS Load Video video list.
-# The model lists are not fetched again. The proxy waits this many seconds first. Uploads
-# that finish in this time share one refresh. Edit here; not shown in the UI.
+# The model lists are not fetched again. The proxy waits until no upload has finished for
+# UPLOAD_REFRESH_DELAY seconds, so a batch of uploads gets one refresh. It does not wait
+# more than UPLOAD_REFRESH_MAX_WAIT seconds after the first upload of the batch.
+# Edit here; not shown in the UI.
 UPLOAD_REFRESH_DELAY = 2
+UPLOAD_REFRESH_MAX_WAIT = 30
 
 # The dropdowns that list files of the "input" folder, in the form "NodeClass.input". The
 # proxy fetches these lists again after an upload. Nodes of ComfyUI itself (LoadImage, for

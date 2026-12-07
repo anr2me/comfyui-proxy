@@ -118,6 +118,7 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -972,7 +973,11 @@ def _hook_resource_monitor_events(server) -> None:
 # to say that they go to the CPU container.
 CPU_ROUTE_LOG_INTERVAL = 30.0
 _UPLOAD_ROUTES = ("/upload/image", "/upload/mask")
-_upload_redirect_cpu = {}  # upload route -> True if the CPU endpoint took the upload that got a redirect
+# Uploads that the remote answered with a redirect (HTTP 303) and that are not finished:
+# (upload route, query of the result link) -> {"cpu": the endpoint that took the upload,
+# "started": its start time (time.monotonic), "size": its size in bytes or None}.
+_upload_redirects = {}
+_UPLOAD_REDIRECTS_MAX = 32  # the oldest entry goes when there are more (a browser that gave up)
 _cpu_route_logged = {}  # route -> [monotonic time of its last line, requests since that were not logged]
 
 
@@ -1176,10 +1181,12 @@ async def proxy_middleware(request: web.Request, handler):
     # GPU as usual.
     use_cpu = _use_cpu_target(canonical, path)
     is_upload = request.method in ("POST", "GET") and canonical in _UPLOAD_ROUTES
-    if is_upload and request.method == "GET" and canonical in _upload_redirect_cpu:
+    redirect_key = (canonical, request.rel_url.query_string)
+    redirected = _upload_redirects.get(redirect_key) if is_upload and request.method == "GET" else None
+    if redirected is not None:
         # The result link of a long upload (see below) belongs to the endpoint that took
         # the upload, even if the choice would be another one now.
-        use_cpu = _upload_redirect_cpu[canonical]
+        use_cpu = redirected["cpu"]
     is_view_route = any(canonical == p or canonical.startswith(p + "/") for p in CPU_ELIGIBLE_PREFIXES)
     file_key = None
     if use_cpu and request.method in ("GET", "HEAD") and (is_view_route or _is_asset_route(path)):
@@ -1213,7 +1220,13 @@ async def proxy_middleware(request: web.Request, handler):
         # redirect to a result link. The browser follows it with a GET request, which
         # comes back here and ends the upload (the code below). An upload that takes
         # longer than one more time limit gets another redirect: the same happens again.
-        _upload_redirect_cpu[canonical] = use_cpu
+        # The upload keeps its endpoint, start time and size from one redirect to the next.
+        entry = (_upload_redirects.pop(redirect_key, None) if request.method == "GET" else None) or {
+            "cpu": use_cpu, "started": started, "size": request.content_length,
+        }
+        _upload_redirects[(canonical, urlsplit(resp.headers.get("Location", "")).query)] = entry
+        while len(_upload_redirects) > _UPLOAD_REDIRECTS_MAX:
+            _upload_redirects.pop(next(iter(_upload_redirects)))
         logger.info(
             f"[ComfyUI Proxy] The upload is still running on the remote {'CPU' if use_cpu else 'GPU'} "
             "after its time limit for one request. The browser waits for it on the result link."
@@ -1224,9 +1237,14 @@ async def proxy_middleware(request: web.Request, handler):
             f"[ComfyUI Proxy] The remote {'CPU' if use_cpu else 'GPU'} answered {request.method} {path} "
             f"with HTTP {resp.status}, not as an upload that finished."
         )
+    if is_upload and request.method == "GET" and resp.status != 303:
+        _upload_redirects.pop(redirect_key, None)
     if is_upload and 200 <= resp.status < 300:
         if upload_answer is not None:
-            _log_upload_done(use_cpu, upload_answer, request.content_length, time.monotonic() - started)
+            # After a redirect, the size and the start time are those of the first request.
+            size = redirected["size"] if redirected else request.content_length
+            began = redirected["started"] if redirected else started
+            _log_upload_done(use_cpu, upload_answer, size, time.monotonic() - began)
         # An upload is what changes the Imported list: refresh the saved copy now,
         # from the container that took it (it is awake), so opening the tab later
         # needs no request to the remote at all (files_cache.py).

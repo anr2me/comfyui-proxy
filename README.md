@@ -141,7 +141,8 @@ Tap the pill, then the label, to open the panel.
   the follow-up GET request. The log also shows a line when the remote
   answers an upload with another HTTP 3xx or 4xx status. The upload-completed line
   and the refresh of the input file lists come when the follow-up request
-  finishes.
+  finishes. The size and the time in the upload-completed line are those of
+  the whole upload, from the first request.
 - If you press **Run** while the GPU is still starting up, each click shows
   up in the **Job Queue** straight away, marked as waiting for a machine, so
   you know it registered (and how many you've queued). You can cancel these
@@ -196,18 +197,20 @@ Tap the pill, then the label, to open the panel.
   (it ignores `clipspace`), not files.
   When an upload finishes, the proxy fetches again only the lists of input
   files. It does not fetch the model lists again, so many models do not
-  make this slow. The proxy waits 2 seconds first, so uploads that finish
-  together share one fetch. The proxy finds these lists from the upload
+  make this slow. The proxy waits until no upload has finished for 2
+  seconds, so a batch of uploads gets one fetch. It waits at most 30
+  seconds after the first upload of the batch. The proxy finds these lists from the upload
   flag that the nodes of ComfyUI set on the dropdown (for example,
   `image_upload` in Load Image), and from `INPUT_FILE_FIELDS` in
   `proxy/config.py`. That list has the VHS Load Video, VHS Load Video
   FFmpeg, VHS Load Audio (Upload) and VHS Load Images (Upload) dropdowns.
-  Add the dropdowns of other custom nodes to it. If the CPU endpoint took the upload, the proxy asks
-  the CPU endpoint. If the proxy
-  saved its lists with an older version, the first upload fetches all lists
-  once. To load the new list, press `R` in ComfyUI or reload the browser
-  tab. To change the wait time, edit `UPLOAD_REFRESH_DELAY` in
-  `proxy/config.py`.
+  Add the dropdowns of other custom nodes to it. If the CPU endpoint took
+  the upload, the proxy asks the CPU endpoint. The proxy does not wake the
+  endpoint first, because the upload just woke it. If the proxy saved its
+  lists with an older version, the first upload fetches all lists once. To
+  load the new list, press `R` in ComfyUI or reload the browser tab. To
+  change the wait times, edit `UPLOAD_REFRESH_DELAY` and
+  `UPLOAD_REFRESH_MAX_WAIT` in `proxy/config.py`.
 - The **Imported** tab of the Media Assets panel lists the files on the
   remote (those you uploaded or imported), not the ones on your computer.
   That list is kept on your computer (in `remote_files.db`, separately for
