@@ -31,8 +31,8 @@ cd comfyui-proxy
 pip install -r requirements.txt
 ```
 
-<i><b>Note:</b> It's recommended to install the same custom nodes on your local ComfyUI with the one available on your server side ComfyUI, so you can use those custom nodes on your workflow locally. 
-Meanwhile, models list will be pulled from server side ComfyUI, thus you can't use your locally downloaded models when the Remote GPU is enabled, since the models might not be available on server side.</i>
+<i><b>Note:</b> It's recommended to install the same custom nodes on your local ComfyUI with the one available on your server side ComfyUI, so you can use those custom nodes on your workflow locally.  
+Meanwhile, some file list (i.e. models, input, sampler/scheduler, etc.) will be pulled from remote/server side ComfyUI, thus you can't use your local files that don't exist on server side when the Remote GPU is enabled.</i>
 
 ## Settings
 
@@ -128,9 +128,9 @@ Tap the pill, then the label, to open the panel.
   `UPLOAD_HARD_CEILING` in `proxy/config.py`.
 - When an upload finishes, the console log shows the name of the file that the
   remote saved. For example:
-  `Upload completed on remote CPU: lq.mp4 (type: input, 120.5 MB in 83s).`
+  `Upload completed on remote CPU: video.mp4 (type: input, 120.5 MB in 83s).`
   Use this name to find your file. The remote can change the name. For
-  example, it saves a second `lq.mp4` as `lq (1).mp4`. If an upload fails, the
+  example, it saves a second `video.mp4` as `video (1).mp4`. If an upload fails, the
   log shows an error and the file did not arrive.
 - The remote can answer a long upload with a redirect (HTTP 303), because
   one request has a time limit there. For example, Modal uses 150 seconds.
