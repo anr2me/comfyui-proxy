@@ -26,6 +26,7 @@ model lists are not scanned again (see schedule_upload_refresh()).
 """
 
 import asyncio
+import fnmatch
 import logging
 import os
 import time
@@ -150,6 +151,7 @@ def hide_local_models(data) -> int:
     joins the files of two folders (the CLIP loaders of ComfyUI-GGUF list the
     "clip" and the "clip_gguf" folders together) is emptied too: all its options
     must look like file names (they have a ".") and all be files of some folder.
+    The dropdowns named in config.LOCAL_ONLY_FIELDS are emptied too.
     Returns how many dropdowns were emptied."""
     if not isinstance(data, dict):
         return 0
@@ -157,8 +159,9 @@ def hide_local_models(data) -> int:
     if not file_sets:
         return 0
     all_files = frozenset().union(*file_sets)
+    local_only = tuple(getattr(cfgmod, "LOCAL_ONLY_FIELDS", ()))
     hidden = 0
-    for node_info in data.values():
+    for node_name, node_info in data.items():
         inputs = node_info.get("input") if isinstance(node_info, dict) else None
         if not isinstance(inputs, dict):
             continue
@@ -166,15 +169,15 @@ def hide_local_models(data) -> int:
             group_inputs = inputs.get(group)
             if not isinstance(group_inputs, dict):
                 continue
-            for pdef in group_inputs.values():
+            for pname, pdef in group_inputs.items():
                 options = _combo_options(pdef)
                 if not options:
                     continue
                 real = {o for o in options if isinstance(o, str) and o not in _PLACEHOLDER_OPTIONS}
-                if real and (
+                if (real and (
                     any(real <= files for files in file_sets)
                     or (real <= all_files and all("." in o for o in real))
-                ):
+                )) or any(fnmatch.fnmatchcase(f"{node_name}.{pname}", pat) for pat in local_only):
                     if isinstance(pdef[0], list):
                         pdef[0] = []
                     else:

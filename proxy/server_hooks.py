@@ -150,7 +150,14 @@ GPU_ONLY_CONDITIONAL_PREFIXES = ("/history",)
 # CPU-only container sharing the same persistent volume, so they can also
 # proxy (to that CPU target) even while the GPU is idle, when one is
 # configured — see _use_cpu_target().
-CPU_ELIGIBLE_EXACT = {"/upload/image", "/upload/mask"}
+# Routes of custom nodes that list what is on the remote (here: the mods of the MiniMax H3
+# RefMods nodes, which their "Refresh RefMods" button and their library dialog ask for).
+# They go to the remote like the file routes. Without a way to ask the remote cheaply (no
+# CPU endpoint, GPU idle) the proxy answers HTTP 503 and does not wake the GPU: the node
+# keeps its list. Never this computer's own list, which has files the remote may not have.
+# Add the list route of another custom node here (the remote needs that node too).
+REMOTE_LIST_ROUTES = {"/refmods/library"}
+CPU_ELIGIBLE_EXACT = {"/upload/image", "/upload/mask"} | REMOTE_LIST_ROUTES
 CPU_ELIGIBLE_PREFIXES = ("/view", "/viewvideo")
 # The asset API of an --enable-assets remote: "/api/assets...", and only that.
 # Reads and changes alike go to the CPU endpoint whenever one is configured (even
@@ -1135,6 +1142,12 @@ async def proxy_middleware(request: web.Request, handler):
             if request.method != "GET":
                 view_local_path = None
 
+    if _is_enabled() and request.method == "GET" and canonical in REMOTE_LIST_ROUTES and not _should_proxy(path):
+        logger.info(
+            f"[ComfyUI Proxy] {path} needs the remote, but the GPU is idle and there is no CPU endpoint: "
+            "answered HTTP 503, so the node keeps its list."
+        )
+        return web.json_response({"error": "The remote is not reachable without waking the GPU."}, status=503)
     if not _is_enabled() or not _should_proxy(path):
         if _is_enabled():
             stub = _stub_fake_gpu_patch(request, canonical)

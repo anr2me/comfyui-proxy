@@ -213,6 +213,18 @@ Tap the pill, then the label, to open the panel.
   load the new list, press `R` in ComfyUI or reload the browser tab. To
   change the wait times, edit `UPLOAD_REFRESH_DELAY` and
   `UPLOAD_REFRESH_MAX_WAIT` in `proxy/config.py`.
+- The MiniMax H3 RefMods nodes work the same way. Their `mod_` dropdowns
+  show the mods in the `models/refmods` folder of the remote. If the proxy
+  has no list yet, these dropdowns stay empty. `LOCAL_ONLY_FIELDS` in
+  `proxy/config.py` sets this. These nodes also have a **Refresh RefMods**
+  button and a **RefMod library** dialog. Both ask the route
+  `/refmods/library`. The proxy sends this route to the remote, so they show
+  the mods of the remote, not those of your computer. It uses the CPU
+  endpoint if you have one, or the GPU while it runs. In other cases, the
+  proxy answers HTTP 503 and the node keeps its list. The proxy does not
+  wake the GPU for this route. To send the list route of another custom
+  node to the remote, add it to `REMOTE_LIST_ROUTES` in
+  `proxy/server_hooks.py`. The remote needs the same custom node.
 - The **Imported** tab of the Media Assets panel lists the files on the
   remote (those you uploaded or imported), not the ones on your computer.
   That list is kept on your computer (in `remote_files.db`, separately for

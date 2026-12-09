@@ -68,6 +68,14 @@ INPUT_FILE_FIELDS = (
     "VHS_LoadImages.directory",  # lists the subfolders of "input", not files
 )
 
+# Dropdowns that are always emptied while no remote list is saved, even if the proxy cannot
+# tell that their options are local files (for example, the names have no file ending, or
+# the node also lists a folder of its own). They are in the form "NodeClass.input"; "*"
+# matches any characters. This has the mod dropdowns of the MiniMax H3 RefMods nodes
+# (their mods are in the folder "refmods", and the node shows them without ".safetensors").
+# Edit here; not shown in the UI.
+LOCAL_ONLY_FIELDS = ("MiniMaxH3RefMods*.mod_*",)
+
 DEFAULT_CONFIG = {
     "enabled": False,          # forwarder is OFF by default
     "remote_url": "",          # the GPU endpoint, e.g. https://my-endpoint.runpod.net
