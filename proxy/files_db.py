@@ -310,6 +310,19 @@ def load(remote, key):
     return _run(work, default=None)
 
 
+def expire(assets_only=True):
+    """Mark saved lists as out of date, for every remote. The data stays, to show
+    while the remote can't be asked. Subtracting a constant keeps their order,
+    which recent_keys() and the pruning use."""
+    def work(conn):
+        sql = "UPDATE lists SET saved_at = saved_at - 1e10 WHERE saved_at > 0"
+        if assets_only:
+            sql += " AND kind = 'assets'"
+        with conn:
+            conn.execute(sql)
+    _run(work)
+
+
 def recent_keys(remote, count) -> list:
     """The most recently saved requests of this remote, newest first."""
     return _run(lambda conn: [r[0] for r in conn.execute(

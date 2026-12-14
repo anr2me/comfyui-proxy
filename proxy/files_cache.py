@@ -16,13 +16,19 @@ computer's own files are never shown in place of the remote's: they may not
 exist there. The lists are kept in a small SQLite database next to the config
 (remote_files.db, see files_db.py), per remote URL, so they survive restarts.
 
+The asset lists are also shown from the saved copy, because the frontend asks
+for them often (for example, on each workflow tab switch, to find missing media)
+and each request would wake the CPU endpoint. mark_stale() makes the proxy ask
+again: after a job, an upload, a change through the asset API, an output scan or
+Refresh Models. A copy older than LIST_MAX_AGE is asked again too.
+
 The Imported tab's list (/internal/files/input) only changes when something is
 uploaded, so it is shown from the saved copy without asking the remote at all —
 a CPU endpoint would otherwise be woken every time the tab is opened. The proxy
 refreshes the saved copy itself right after an upload it forwarded
 (refresh_input_soon(), asking the container that took the upload, which is awake
 then). The remote is only asked when there is no saved list yet, or the saved one
-is older than INPUT_LIST_MAX_AGE (files added some other way get picked up then).
+is older than LIST_MAX_AGE (files added some other way get picked up then).
 
 Output scan: with the assets system on only in the CPU container, nothing there
 learns about the files a job saved from the GPU container until it scans its
@@ -59,11 +65,15 @@ ASSETS_PATH = "/api/assets"
 
 MAX_KEYS_PER_REMOTE = 40  # distinct requests (path + query) kept per remote URL; oldest dropped first
 REFRESH_KEYS = 6          # how many of the most recent ones refresh_known() asks the remote again
-INPUT_LIST_MAX_AGE = 24 * 3600.0  # seconds the Imported list is shown from the saved copy before the remote is asked again
+LIST_MAX_AGE = 24 * 3600.0  # seconds a list is shown from the saved copy before the remote is asked again
+SCAN_SETTLE_TIME = 60.0     # seconds after an output scan request in which saved asset lists are not trusted
+_COMPLETION_TYPES = {"execution_success", "execution_error", "execution_interrupted"}
 _CONDITIONAL_HEADERS = {"if-none-match", "if-modified-since", "if-range", "range"}
 
 _MISSING = object()
 _warned_disabled = set()  # remote URLs we already said have no assets system
+_generation = 0           # goes up on each mark_stale(): an answer asked for before that is already old
+_unsettled_until = 0.0    # time.monotonic() until which an output scan may still be running
 _output_dirty = False     # a job saved a file to the output folder since the last scan request
 _gpu_assets = {}          # GPU URL -> (does that container run the assets system?, when asked)
 _GPU_ASSETS_TTL = 600.0
@@ -131,6 +141,15 @@ def _recent_keys(remote: str, count: int) -> list:
     return files_db.recent_keys(remote, count)
 
 
+def mark_stale(everything: bool = False):
+    """The files on the remote may have changed: ask it again the next time a
+    list is needed. This sends no request. `everything` includes the Imported
+    list, which uploads otherwise refresh by themselves."""
+    global _generation
+    _generation += 1
+    files_db.expire(assets_only=not everything)
+
+
 # ---------------------------------------------------------------------------
 # Talking to the remote
 # ---------------------------------------------------------------------------
@@ -176,12 +195,10 @@ async def handle_request(request: web.Request, reachable: bool, use_cpu: bool) -
     key = _request_key(path, request.rel_url.query)
     label = "CPU" if use_cpu else "GPU"
 
-    if path == FILES_PATH:
-        # The Imported list only changes by uploads, which refresh it (see
-        # refresh_input_soon()): no need to ask the remote — and wake a CPU
-        # endpoint — every time the tab is opened.
+    # A saved copy that is still good answers without waking anything.
+    if path == FILES_PATH or time.monotonic() >= _unsettled_until:
         age = await asyncio.to_thread(files_db.age, remote, key)
-        if age is not None and age < INPUT_LIST_MAX_AGE:
+        if age is not None and age < LIST_MAX_AGE:
             data = await asyncio.to_thread(_lookup, remote, key)
             if data is not _MISSING:
                 resp = web.json_response(data)
@@ -189,6 +206,8 @@ async def handle_request(request: web.Request, reachable: bool, use_cpu: bool) -
                 return resp
 
     if reachable and not forwarder.circuit_is_open(use_cpu):
+        generation = _generation
+        logger.info(f"[ComfyUI Proxy] Asking the remote {label} for {logsafe.sanitize_logs(key)}")
         try:
             status, raw, ctype = await _fetch(key, use_cpu, request)
         except asyncio.TimeoutError:
@@ -205,6 +224,8 @@ async def handle_request(request: web.Request, reachable: bool, use_cpu: bool) -
                 data = _parse(raw)
                 if data is not _MISSING and _valid(key, data):
                     await asyncio.to_thread(_store, remote, key, data)
+                    if generation != _generation or (path == ASSETS_PATH and time.monotonic() < _unsettled_until):
+                        await asyncio.to_thread(files_db.expire)  # changed, or still scanning: ask again later
                     return web.Response(body=raw, status=status, content_type=ctype)
                 logger.warning(f"[ComfyUI Proxy] The remote {label} answered {path} with something unexpected; showing the saved list.")
             elif status >= 500:
@@ -239,7 +260,12 @@ def note_message(parsed):
     node's outputs; only {"type": "output"} items are files in that folder
     (previews are "temp")."""
     global _output_dirty
-    if not isinstance(parsed, dict) or parsed.get("type") != "executed":
+    if not isinstance(parsed, dict):
+        return
+    mtype = parsed.get("type")
+    if mtype in _COMPLETION_TYPES or (mtype == "executing" and (parsed.get("data") or {}).get("node") is None):
+        mark_stale()  # a job ended
+    if mtype != "executed":
         return
     outputs = (parsed.get("data") or {}).get("output")
     if not isinstance(outputs, dict):
@@ -280,7 +306,7 @@ async def _post_output_scan(use_cpu: bool) -> int:
 
 
 async def _scan_output(reason: str):
-    global _output_dirty
+    global _output_dirty, _unsettled_until
     if not _output_dirty:
         return  # another call got here first
     _output_dirty = False
@@ -295,6 +321,10 @@ async def _scan_output(reason: str):
         logger.warning(f"[ComfyUI Proxy] Could not ask the remote CPU to rescan its output folder ({reason}): {e}")
         _output_dirty = True
         return
+    if status in (200, 202, 409):
+        # The scan runs after this answer: ask again during and after it.
+        _unsettled_until = time.monotonic() + SCAN_SETTLE_TIME
+        mark_stale()
     if status in (200, 202):
         logger.info(f"[ComfyUI Proxy] Asked the remote CPU to rescan its output folder, so the new results show up in the asset lists ({reason}).")
     elif status == 409:

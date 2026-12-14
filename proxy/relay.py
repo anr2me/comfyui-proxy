@@ -874,6 +874,7 @@ async def _run_relay(client_id: str):
             # Best-effort: the remote may genuinely be gone by now, in which
             # case this just fails quietly like any other refresh attempt would.
             if not released:  # nothing ran, so there is nothing new to cache
+                files_cache.mark_stale()  # also when no completion message arrived
                 await jobs_cache.refresh_known(reason=f"client {client_id} relay closing")
                 await files_cache.refresh_known(reason=f"client {client_id} relay closing")
             if not cancelled and finished_clean and not state.has_incomplete_job():

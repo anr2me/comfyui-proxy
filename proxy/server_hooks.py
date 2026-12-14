@@ -42,9 +42,9 @@ Routing rules:
   - The file lists behind the Media Assets panel — GET /internal/files/input
     (the Imported tab) and, with --enable-assets, GET /api/assets — come from
     the remote, and the last list seen is kept (files_cache.py) to show while
-    the remote is asleep. The Imported list is shown from that saved copy (it
-    only changes by uploads, after which it is refreshed) instead of waking the
-    remote whenever the tab is opened. The rest of the asset API (/api/assets/<id>, its
+    the remote is asleep. Both are shown from that saved copy until something
+    may have changed them (see files_cache.py), instead of waking the remote on
+    each request. The rest of the asset API (/api/assets/<id>, its
     content, ...) is forwarded too — to the CPU endpoint when there is one,
     else the GPU while it's up; only /api/assets/seed and /api/assets/prune
     stay local, since they scan this computer's folders.
@@ -1252,6 +1252,8 @@ async def proxy_middleware(request: web.Request, handler):
         )
     if is_upload and request.method == "GET" and resp.status != 303:
         _upload_redirects.pop(redirect_key, None)
+    if request.method not in ("GET", "HEAD") and _is_asset_route(path) and 200 <= resp.status < 300:
+        files_cache.mark_stale()  # an asset was added, changed or deleted
     if is_upload and 200 <= resp.status < 300:
         if upload_answer is not None:
             # After a redirect, the size and the start time are those of the first request.
@@ -1261,6 +1263,7 @@ async def proxy_middleware(request: web.Request, handler):
         # An upload is what changes the Imported list: refresh the saved copy now,
         # from the container that took it (it is awake), so opening the tab later
         # needs no request to the remote at all (files_cache.py).
+        files_cache.mark_stale()
         files_cache.refresh_input_soon(use_cpu)
         # ...and it changes the dropdowns that list the input files (the video list of
         # VHS Load Video, for example): fetch only those lists again (models_cache.py).
@@ -1368,6 +1371,7 @@ def setup():
         logsafe.remember()  # the URLs and keys about to change must stay hidden in later log lines
         prev = cfgmod.load_config()
         url_changed = "remote_url" in clean and clean["remote_url"] != prev.get("remote_url")
+        cpu_url_changed = "remote_cpu_url" in clean and clean["remote_cpu_url"] != prev.get("remote_cpu_url")
         newly_enabled = clean.get("enabled") and not prev.get("enabled")
 
         cfg = cfgmod.update_config(clean)
@@ -1378,6 +1382,9 @@ def setup():
             # Counted as in progress right away, so the response below already
             # reports models_refreshing=True instead of a misleading "not cached".
             models_cache.schedule_refresh(force=url_changed)
+
+        if url_changed or cpu_url_changed or newly_enabled:
+            files_cache.mark_stale(everything=True)
 
         if url_changed:
             state.clear_all()  # a switched endpoint invalidates any tracked remote job
@@ -1399,6 +1406,7 @@ def setup():
     async def _refresh_models(request):
         if not cfgmod.get("remote_url"):
             return web.json_response({"error": "remote URL not configured"}, status=400)
+        files_cache.mark_stale(everything=True)  # the next file list request asks the remote again
         cache = await models_cache.refresh_models_cache(force=True, manual=True)  # the user asked: worth waking something
         return web.json_response({"count": len(cache) if cache else 0})
 

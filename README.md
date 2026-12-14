@@ -227,16 +227,24 @@ Tap the pill, then the label, to open the panel.
   `proxy/server_hooks.py`. The remote needs the same custom node.
 - The **Imported** tab of the Media Assets panel lists the files on the
   remote (those you uploaded or imported), not the ones on your computer.
-  That list is kept on your computer (in `remote_files.db`, separately for
-  each URL) and updated whenever you upload a file, so opening the tab wakes
-  nothing. The remote is only asked when there's no saved list yet or it's
-  over a day old — your **Remote CPU URL** if you have one, else the GPU if
-  it's running; if neither can be asked you keep seeing the saved list (an
-  empty one if there never was any). The asset lists below are asked of the
-  remote each time.
+  The proxy keeps this list and the asset lists on your computer (in
+  `remote_files.db`, separately for each URL). It shows the saved list and does
+  not wake the remote. It asks the remote again only if one of these conditions
+  is true:
+  - There is no saved list for the request.
+  - The saved list is more than 1 day old.
+  - For asset lists: a job ended, a file upload finished, or you changed an
+    asset. An output scan also causes this.
+  - You clicked **Refresh Models**, or you changed a remote URL.
+
+  To ask the remote, the proxy uses your **Remote CPU URL**. If you do not have
+  one, it uses the GPU, but only while the GPU runs. If the proxy cannot ask the
+  remote, you see the saved list. If there is no saved list, you see an empty
+  list. When the proxy asks the remote, the console log shows the request. If
+  you add files to the remote by a different method, click **Refresh Models**.
   With `--enable-assets` on your local ComfyUI the panel uses the asset lists
-  instead, with previews and edits too, and the proxy answers all of it from
-  the remote.  </br>_Safest:_ when you have a **Remote CPU URL**, turn the assets
+  instead, with previews and edits too, and the proxy gets all of it from
+  the remote (the lists also from the saved copy).  </br>_Safest:_ when you have a **Remote CPU URL**, turn the assets
   system on only for that CPU container and leave it off on the GPU one;
   after your last job finishes, the proxy then asks the CPU container to
   rescan its output folder once, so new results show up (not after every
